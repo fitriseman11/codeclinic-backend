@@ -1,0 +1,11 @@
+{
+  "name": "codeclinic-functions",
+  "private": true,
+  "main": "index.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": "22" },
+  "dependencies": {
+    "firebase-admin": "^13.0.0",
+    "firebase-functions": "^6.0.0"
+  }
+}
