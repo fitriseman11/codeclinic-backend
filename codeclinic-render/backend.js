@@ -7,6 +7,7 @@ initializeApp();
 const db = getFirestore();
 const levels = ["Beginner", "Intermediate", "Advanced"];
 const dayMs = 24 * 60 * 60 * 1000;
+const defaultSchool = "SMK Seri Wangsa";
 
 const users = db.collection("users");
 const stats = db.collection("student_stats");
@@ -82,7 +83,7 @@ async function submitAttempt(uid, data) {
     }
     const view = publicQuestion.data();
     if (!view.options.some((item) => item.id === optionId)) {
-      throw new HttpsError("invalid-argument", "Choose an option from this question.");
+      throw new HttpsError("failed-precondition", "Question options have changed. Reopen the quiz and choose again.");
     }
     const answerRows = await transaction.get(options.where("question_id", "==", questionId));
     const correctOption = answerRows.docs.find((doc) => doc.get("is_correct") === true);
@@ -139,6 +140,75 @@ async function submitAttempt(uid, data) {
   });
 }
 
+function isTeacher(snapshot) {
+  return snapshot.exists && snapshot.get("enabled") !== false;
+}
+
+function requireTeacher(snapshot) {
+  if (!isTeacher(snapshot)) {
+    throw new HttpsError("permission-denied", "This account does not have teacher access.");
+  }
+}
+
+async function allocateStudentCode(transaction) {
+  const sequence = db.collection("metadata").doc("student_sequence");
+  const counter = await transaction.get(sequence);
+  let next = counter.get("last_id") ?? 0;
+  let code;
+  let taken;
+  do {
+    code = `CC-${String(++next).padStart(6, "0")}`;
+    taken = await transaction.get(users.where("student_code", "==", code).limit(1));
+  } while (!taken.empty);
+  transaction.set(sequence, { last_id: next });
+  return code;
+}
+
+async function registerStudent(uid, data) {
+  const fields = {
+    full_name: inputText(data.full_name, "full name", 120),
+    class_form: inputText(data.class_form, "class/form", 80),
+    school_name: inputText(data.school_name, "school name", 120),
+  };
+  return db.runTransaction(async (transaction) => {
+    const ref = users.doc(uid);
+    const [account, deleted, role] = await transaction.getAll(ref, deletedAccounts.doc(uid), admins.doc(uid));
+    if (deleted.exists || isTeacher(role)) {
+      throw new HttpsError("permission-denied", "This account cannot register as a student.");
+    }
+    // The same Firebase account can retry after a lost response.
+    if (account.exists) return;
+    const studentCode = await allocateStudentCode(transaction);
+    transaction.create(ref, { ...fields, student_code: studentCode });
+  });
+}
+
+async function ensureStudentCode(user) {
+  if (user.get("student_code")?.trim()) return user.get("student_code");
+  return db.runTransaction(async (transaction) => {
+    const [latest, role] = await transaction.getAll(user.ref, admins.doc(user.id));
+    requireProfile(latest);
+    if (role.exists || latest.get("student_code")?.trim()) return latest.get("student_code") ?? null;
+    const code = await allocateStudentCode(transaction);
+    transaction.update(user.ref, { student_code: code });
+    return code;
+  });
+}
+
+async function initializeTeacher(uid) {
+  await db.runTransaction(async (transaction) => {
+    const ref = users.doc(uid);
+    const [account, role] = await transaction.getAll(ref, admins.doc(uid));
+    requireTeacher(role);
+    if (account.exists) return;
+    transaction.create(ref, {
+      full_name: role.get("display_name") || "Teacher",
+      school_name: role.get("school_name") || defaultSchool,
+      class_form: role.get("class_form") || "",
+    });
+  });
+}
+
 function studentAlias(uid) {
   return `Student ${createHash("sha256").update(uid).digest("hex").slice(0, 8).toUpperCase()}`;
 }
@@ -171,12 +241,14 @@ async function profile(uid, email) {
     admins.doc(uid).get(), leaderboardRows("all"),
   ]);
   const info = requireProfile(user);
+  const studentCode = role.exists ? info.student_code : await ensureStudentCode(user);
   const value = summary.data() ?? {};
   const rank = ranking.findIndex((entry) => entry.uid === uid) + 1;
   const yesterday = malaysiaDay(Date.now() - dayMs);
   return {
     user: {
-      ...info, firebase_uid: uid, email, role: role.exists ? "admin" : "student",
+      ...info, student_code: studentCode ?? null, firebase_uid: uid, email,
+      role: isTeacher(role) ? "admin" : "student",
       xp: value.xp ?? 0,
       streak_days: value.last_active_date >= yesterday ? value.streak_days : 0,
       best_streak: value.best_streak ?? 0, rank: rank || null,
@@ -185,12 +257,7 @@ async function profile(uid, email) {
       exercises_done: value.exercises_done ?? 0,
       accuracy: accuracy(value.correct ?? 0, value.attempts ?? 0),
     },
-    recent_activity: recent.docs.map((doc) => ({
-      question_code: doc.get("question_code"), module_title: doc.get("module_title"),
-      difficulty: doc.get("difficulty"), is_correct: doc.get("is_correct"),
-      xp_earned: doc.get("xp_earned"),
-      attempted_at: doc.get("attempted_at").toDate().toISOString(),
-    })),
+    recent_activity: recent.docs.map(attemptSummary),
     badges: [],
   };
 }
@@ -198,9 +265,6 @@ async function profile(uid, email) {
 async function updateProfile(uid, data) {
   const next = {
     full_name: inputText(data.full_name, "full name", 120),
-    class_form: inputText(data.class_form, "class/form", 80),
-    school_name: inputText(data.school_name, "school name", 120, false) || "SMK Seri Wangsa",
-    student_code: inputText(data.student_code, "student ID", 60, false),
   };
   if (data.remove_picture === true) {
     next.profile_picture = FieldValue.delete();
@@ -215,19 +279,98 @@ async function updateProfile(uid, data) {
   await users.doc(uid).update(next);
 }
 
-async function adminDashboard() {
+function attemptSummary(doc) {
+  return {
+    question_code: doc.get("question_code"), module_title: doc.get("module_title"),
+    difficulty: doc.get("difficulty"), is_correct: doc.get("is_correct"),
+    xp_earned: doc.get("xp_earned"),
+    attempted_at: doc.get("attempted_at").toDate().toISOString(),
+  };
+}
+
+function rosterValue(value) {
+  return typeof value === "string"
+    ? value.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase()
+    : "";
+}
+
+function rosterMatches(teacher, student) {
+  const school = rosterValue(teacher.get("school_name"));
+  const classroom = rosterValue(teacher.get("class_form"));
+  return Boolean(school && classroom &&
+    school === rosterValue(student.get("school_name") ?? defaultSchool) &&
+    classroom === rosterValue(student.get("class_form")));
+}
+
+function requireStudentInRoster(teacher, student, targetRole) {
+  requireTeacher(teacher);
+  if (!student.exists || targetRole.exists || !rosterMatches(teacher, student)) {
+    throw new HttpsError("permission-denied", "This student is not in your assigned class.");
+  }
+}
+
+function studentDetails(doc, summary) {
+  return {
+    uid: doc.id, full_name: doc.get("full_name") ?? "Student",
+    class_form: doc.get("class_form") ?? "", school_name: doc.get("school_name") ?? defaultSchool,
+    student_code: doc.get("student_code") ?? "",
+    xp: summary.xp ?? 0, streak_days: summary.streak_days ?? 0,
+    exercises_done: summary.exercises_done ?? 0,
+    accuracy: accuracy(summary.correct ?? 0, summary.attempts ?? 0),
+    last_active_date: summary.last_active_date ?? null,
+  };
+}
+
+function targetStudentId(data) {
+  const uid = inputText(data.student_uid, "student account", 128);
+  if (uid.includes("/")) throw new HttpsError("invalid-argument", "Invalid student account.");
+  return uid;
+}
+
+async function getStudent(teacherId, data) {
+  const uid = targetStudentId(data);
+  const ref = users.doc(uid);
+  return db.runTransaction(async (transaction) => {
+    const [teacher, student, role, summary] = await transaction.getAll(
+      admins.doc(teacherId), ref, admins.doc(uid), stats.doc(uid),
+    );
+    requireStudentInRoster(teacher, student, role);
+    const recent = await transaction.get(ref.collection("attempts").orderBy("attempted_at", "desc").limit(10));
+    return { ...studentDetails(student, summary.data() ?? {}), recent_activity: recent.docs.map(attemptSummary) };
+  });
+}
+
+async function updateStudent(teacherId, data) {
+  const uid = targetStudentId(data);
+  const fields = {
+    full_name: inputText(data.full_name, "full name", 120),
+    class_form: inputText(data.class_form, "class/form", 80),
+    school_name: inputText(data.school_name, "school name", 120),
+  };
+  await db.runTransaction(async (transaction) => {
+    const ref = users.doc(uid);
+    const [teacher, student, role] = await transaction.getAll(admins.doc(teacherId), ref, admins.doc(uid));
+    requireStudentInRoster(teacher, student, role);
+    transaction.update(ref, fields);
+  });
+  return {};
+}
+
+async function adminDashboard(teacher) {
   const [moduleRows, publicRows, userRows, summaries, roles] = await Promise.all([
     modules.get(), quiz.get(),
-    users.select("full_name", "class_form", "student_code").get(),
+    users.select("full_name", "class_form", "school_name", "student_code").get(),
     stats.get(), admins.select().get(),
   ]);
   const byUser = new Map(summaries.docs.map((doc) => [doc.id, doc.data()]));
   const adminIds = new Set(roles.docs.map((doc) => doc.id));
+  const roster = userRows.docs.filter((doc) => !adminIds.has(doc.id) && rosterMatches(teacher, doc));
   const today = malaysiaDay(Date.now());
   let correct = 0;
   let attempts = 0;
   const byModule = new Map();
-  for (const summary of byUser.values()) {
+  for (const student of roster) {
+    const summary = byUser.get(student.id) ?? {};
     correct += summary.correct ?? 0;
     attempts += summary.attempts ?? 0;
     for (const [id, stats] of Object.entries(summary.module_stats ?? {})) {
@@ -237,14 +380,13 @@ async function adminDashboard() {
       byModule.set(id, total);
     }
   }
-  const students = userRows.docs.filter((doc) => !adminIds.has(doc.id)).map((doc) => {
-    const summary = byUser.get(doc.id) ?? {};
-    return {
-      ...doc.data(), xp: summary.xp ?? 0, streak_days: summary.streak_days ?? 0,
-      last_active_date: summary.last_active_date ?? null,
-    };
-  }).sort((a, b) => b.xp - a.xp || a.full_name.localeCompare(b.full_name));
+  const students = roster.map((doc) => studentDetails(doc, byUser.get(doc.id) ?? {}))
+    .sort((a, b) => a.full_name.localeCompare(b.full_name));
   return {
+    classroom: {
+      class_form: teacher.get("class_form") ?? "",
+      school_name: teacher.get("school_name") ?? "",
+    },
     overview: {
       total_students: students.length, total_questions: publicRows.size,
       avg_accuracy: accuracy(correct, attempts),
@@ -266,7 +408,25 @@ async function adminDashboard() {
   };
 }
 
-async function createQuestion(data) {
+async function questionForEdit(uid, data) {
+  const id = positiveInteger(data.question_id, "question ID");
+  return db.runTransaction(async (transaction) => {
+    const [teacher, view, key] = await transaction.getAll(admins.doc(uid), quiz.doc(String(id)), questions.doc(String(id)));
+    requireTeacher(teacher);
+    if (!view.exists || !key.exists) throw new HttpsError("not-found", "Question not found.");
+    const answers = await transaction.get(options.where("question_id", "==", id));
+    const correctIds = new Set(answers.docs.filter((option) => option.get("is_correct")).map((option) => option.id));
+    return {
+      ...view.data(), ...key.data(), id,
+      revision: view.get("revision") ?? 0,
+      options: view.get("options").map((option) => ({
+        option_text: option.option_text, is_correct: correctIds.has(String(option.id)),
+      })),
+    };
+  });
+}
+
+async function saveQuestion(uid, data, questionId) {
   const moduleId = positiveInteger(data.module_id, "module ID");
   if (!levels.includes(data.difficulty)) {
     throw new HttpsError("invalid-argument", "Choose a valid difficulty.");
@@ -296,21 +456,50 @@ async function createQuestion(data) {
   };
   const sequence = db.collection("metadata").doc("question_sequence");
   await db.runTransaction(async (transaction) => {
-    const module = await transaction.get(modules.doc(String(moduleId)));
+    const [teacher, module, counter] = await transaction.getAll(admins.doc(uid), modules.doc(String(moduleId)), sequence);
+    requireTeacher(teacher);
     if (!module.exists) throw new HttpsError("not-found", "Module not found.");
-    const counter = await transaction.get(sequence);
-    const id = Math.max(Date.now(), (counter.get("last_id") ?? 0) + 1);
-    const duplicate = await transaction.get(quiz.where("question_code", "==", display.question_code).limit(1));
-    if (!duplicate.empty) throw new HttpsError("already-exists", "That question code already exists.");
+    const allocated = Math.max(Date.now(), (counter.get("last_id") ?? 0) + 1);
+    const id = questionId ?? allocated;
+    const existingRef = quiz.doc(String(id));
+    const duplicate = await transaction.get(quiz.where("question_code", "==", display.question_code).limit(2));
+    if (duplicate.docs.some((doc) => doc.id !== String(questionId))) {
+      throw new HttpsError("already-exists", "That question code already exists.");
+    }
+    let revision = 0;
+    let oldOptions = [];
+    const nextDisplay = { ...display };
+    if (questionId != null) {
+      const previous = await transaction.get(existingRef);
+      if (!previous.exists) throw new HttpsError("not-found", "Question not found.");
+      revision = previous.get("revision") ?? 0;
+      if (data.expected_revision !== revision) {
+        throw new HttpsError("aborted", "This question changed. Close the editor and reopen it.");
+      }
+      if (previous.get("difficulty") === display.difficulty) {
+        nextDisplay.xp_reward = previous.get("xp_reward") ?? display.xp_reward;
+      }
+      oldOptions = (await transaction.get(options.where("question_id", "==", id))).docs;
+    }
     const publicOptions = answerOptions.map((option, index) => ({
-      id: id * 10 + index + 1, option_text: option.option_text,
+      id: allocated * 10 + index + 1, option_text: option.option_text,
     }));
-    transaction.set(sequence, { last_id: id });
-    transaction.create(questions.doc(String(id)), { ...display, ...privateFields });
-    transaction.create(quiz.doc(String(id)), {
-      ...display, module_title: module.get("title"), module_slug: module.get("slug"),
+    transaction.set(sequence, { last_id: allocated });
+    const publicData = {
+      ...nextDisplay, module_title: module.get("title"), module_slug: module.get("slug"),
       options: publicOptions,
-    });
+      revision: revision + 1,
+    };
+    const privateData = { ...nextDisplay, ...privateFields };
+    const privateRef = questions.doc(String(id));
+    if (questionId == null) {
+      transaction.create(privateRef, privateData);
+      transaction.create(existingRef, publicData);
+    } else {
+      transaction.set(privateRef, privateData);
+      transaction.set(existingRef, publicData);
+      for (const option of oldOptions) transaction.delete(option.ref);
+    }
     for (const [index, option] of answerOptions.entries()) {
       transaction.create(options.doc(String(publicOptions[index].id)), {
         ...option, question_id: id,
@@ -319,9 +508,10 @@ async function createQuestion(data) {
   });
 }
 
-async function deleteQuestion(data) {
+async function deleteQuestion(uid, data) {
   const id = positiveInteger(data.question_id, "question ID");
   await db.runTransaction(async (transaction) => {
+    requireTeacher(await transaction.get(admins.doc(uid)));
     const answerRows = await transaction.get(options.where("question_id", "==", id));
     transaction.delete(quiz.doc(String(id)));
     transaction.delete(questions.doc(String(id)));
@@ -333,6 +523,14 @@ async function handleRequest(request) {
   const uid = request.auth?.uid;
   if (!uid) throw new HttpsError("unauthenticated", "Please sign in.");
   const { action, ...data } = request.data ?? {};
+  if (action === "registerStudent") {
+    await registerStudent(uid, data);
+    return profile(uid, request.auth.token.email ?? "");
+  }
+  if (action === "teacherSession") {
+    await initializeTeacher(uid);
+    return profile(uid, request.auth.token.email ?? "");
+  }
   if (action === "submitAttempt") return submitAttempt(uid, data);
   if (action === "profile") return profile(uid, request.auth.token.email ?? "");
   if (action === "leaderboard") return { leaderboard: await leaderboard(uid, data.period) };
@@ -347,16 +545,24 @@ async function handleRequest(request) {
     await updateProfile(uid, data);
     return profile(uid, request.auth.token.email ?? "");
   }
-  if (!(await admins.doc(uid).get()).exists) {
-    throw new HttpsError("permission-denied", "Admin access is required.");
+  if (action === "studentDetails") return getStudent(uid, data);
+  if (action === "updateStudent") return updateStudent(uid, data);
+  if (action === "questionForEdit") return questionForEdit(uid, data);
+  if (action === "adminDashboard") {
+    const teacher = await admins.doc(uid).get();
+    requireTeacher(teacher);
+    return adminDashboard(teacher);
   }
-  if (action === "adminDashboard") return adminDashboard();
   if (action === "createQuestion") {
-    await createQuestion(data);
+    await saveQuestion(uid, data, null);
+    return {};
+  }
+  if (action === "editQuestion") {
+    await saveQuestion(uid, data, positiveInteger(data.question_id, "question ID"));
     return {};
   }
   if (action === "deleteQuestion") {
-    await deleteQuestion(data);
+    await deleteQuestion(uid, data);
     return {};
   }
   throw new HttpsError("invalid-argument", "Unknown CodeClinic action.");
