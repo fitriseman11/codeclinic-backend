@@ -276,7 +276,11 @@ async function updateProfile(uid, data) {
     }
     next.profile_picture = image;
   }
-  await users.doc(uid).update(next);
+  const ref = users.doc(uid);
+  await db.runTransaction(async (transaction) => {
+    requireProfile(await transaction.get(ref));
+    transaction.update(ref, next);
+  });
 }
 
 function attemptSummary(doc) {
