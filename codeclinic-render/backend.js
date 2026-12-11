@@ -48,6 +48,24 @@ function requireProfile(snapshot) {
   return snapshot.data();
 }
 
+async function requireUnlockedLevel(transaction, profileRef, question) {
+  const levelIndex = levels.indexOf(question.difficulty);
+  for (const difficulty of levels.slice(0, Math.max(0, levelIndex))) {
+    const prerequisites = await transaction.get(
+      quiz.where("module_id", "==", question.module_id).where("difficulty", "==", difficulty).select(),
+    );
+    if (prerequisites.empty) {
+      throw new HttpsError("failed-precondition", `Waiting for ${difficulty} questions in this module.`);
+    }
+    const solved = await transaction.getAll(
+      ...prerequisites.docs.map((document) => profileRef.collection("solved").doc(document.id)),
+    );
+    if (solved.some((document) => !document.exists)) {
+      throw new HttpsError("failed-precondition", `Complete ${difficulty} to unlock ${question.difficulty}.`);
+    }
+  }
+}
+
 async function submitAttempt(uid, data) {
   const questionId = positiveInteger(data.question_id, "question ID");
   const optionId = positiveInteger(data.selected_option_id, "option ID");
@@ -82,6 +100,7 @@ async function submitAttempt(uid, data) {
       throw new HttpsError("not-found", "This question is no longer available.");
     }
     const view = publicQuestion.data();
+    await requireUnlockedLevel(transaction, profileRef, view);
     if (!view.options.some((item) => item.id === optionId)) {
       throw new HttpsError("failed-precondition", "Question options have changed. Reopen the quiz and choose again.");
     }
@@ -118,6 +137,9 @@ async function submitAttempt(uid, data) {
       is_correct: isCorrect, xp_earned: earned, already_solved: solved.exists,
       total_xp: totalXp, streak_days: streak, correct_option_id: correctId,
       explanation: question.explanation ?? "",
+      option_explanations: Object.fromEntries(answerRows.docs
+        .filter((doc) => typeof doc.get("explanation") === "string" && doc.get("explanation").trim())
+        .map((doc) => [doc.id, doc.get("explanation")])),
       wrong_snippet: question.wrong_snippet ?? null,
       correct_snippet: question.correct_snippet ?? null,
     };
@@ -419,13 +441,18 @@ async function questionForEdit(uid, data) {
     requireTeacher(teacher);
     if (!view.exists || !key.exists) throw new HttpsError("not-found", "Question not found.");
     const answers = await transaction.get(options.where("question_id", "==", id));
-    const correctIds = new Set(answers.docs.filter((option) => option.get("is_correct")).map((option) => option.id));
+    const byId = new Map(answers.docs.map((option) => [option.id, option.data()]));
     return {
       ...view.data(), ...key.data(), id,
       revision: view.get("revision") ?? 0,
-      options: view.get("options").map((option) => ({
-        option_text: option.option_text, is_correct: correctIds.has(String(option.id)),
-      })),
+      options: view.get("options").map((option) => {
+        const answer = byId.get(String(option.id));
+        return {
+          option_text: option.option_text,
+          is_correct: answer?.is_correct === true,
+          explanation: answer?.explanation ?? (answer?.is_correct ? key.get("explanation") ?? "" : ""),
+        };
+      }),
     };
   });
 }
@@ -441,6 +468,9 @@ async function saveQuestion(uid, data, questionId) {
   const answerOptions = data.options.map((option) => ({
     option_text: inputText(option?.option_text, "option", 500),
     is_correct: option?.is_correct === true,
+    explanation: option?.explanation === undefined
+      ? null
+      : inputText(option.explanation, "option explanation", 2000),
   }));
   if (answerOptions.filter((option) => option.is_correct).length !== 1) {
     throw new HttpsError("invalid-argument", "Select exactly one correct answer.");
@@ -454,7 +484,8 @@ async function saveQuestion(uid, data, questionId) {
     hint_text: inputText(data.hint_text, "hint", 1000, false) || null,
   };
   const privateFields = {
-    explanation: inputText(data.explanation, "explanation", 5000),
+    explanation: inputText(data.explanation, "explanation", 5000, false) ||
+      answerOptions.find((option) => option.is_correct).explanation || "",
     wrong_snippet: inputText(data.wrong_snippet, "wrong snippet", 5000, false) || null,
     correct_snippet: inputText(data.correct_snippet, "correct snippet", 5000, false) || null,
   };
@@ -505,8 +536,13 @@ async function saveQuestion(uid, data, questionId) {
       for (const option of oldOptions) transaction.delete(option.ref);
     }
     for (const [index, option] of answerOptions.entries()) {
+      const previousOption = oldOptions.find((document) =>
+        document.get("option_text") === option.option_text &&
+        document.get("is_correct") === option.is_correct
+      );
       transaction.create(options.doc(String(publicOptions[index].id)), {
         ...option, question_id: id,
+        explanation: option.explanation ?? previousOption?.get("explanation") ?? null,
       });
     }
   });
