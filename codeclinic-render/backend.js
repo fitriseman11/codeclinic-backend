@@ -1,4 +1,3 @@
-const { createHash } = require("node:crypto");
 const { initializeApp } = require("firebase-admin/app");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 const { HttpsError } = require("firebase-functions/v2/https");
@@ -289,10 +288,6 @@ async function initializeTeacher(uid) {
   });
 }
 
-function studentAlias(uid) {
-  return `Student ${createHash("sha256").update(uid).digest("hex").slice(0, 8).toUpperCase()}`;
-}
-
 async function leaderboardRows(period) {
   const [summaries, roles] = await Promise.all([stats.get(), admins.select().get()]);
   const adminIds = new Set(roles.docs.map((doc) => doc.id));
@@ -307,10 +302,20 @@ async function leaderboardRows(period) {
 }
 
 async function leaderboard(uid, period) {
-  const rows = await leaderboardRows(period);
-  return rows.slice(0, 20).map((row, index) => ({
-    rank: index + 1, is_me: row.uid === uid, full_name: studentAlias(row.uid), xp: row.xp,
-  }));
+  const rows = (await leaderboardRows(period)).slice(0, 20);
+  if (rows.length === 0) return [];
+
+  const profiles = await db.getAll(
+    ...rows.map((row) => users.doc(row.uid)), { fieldMask: ["full_name"] },
+  );
+  const names = new Map(profiles.map((profile) => [profile.id, profile.get("full_name")]));
+  return rows.map((row, index) => {
+    const name = names.get(row.uid);
+    const fullName = typeof name === "string" ? name.trim() : "";
+    return {
+      rank: index + 1, is_me: row.uid === uid, full_name: fullName || "Student", xp: row.xp,
+    };
+  });
 }
 
 async function profile(uid, email) {
