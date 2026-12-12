@@ -534,11 +534,22 @@ for (const { moduleId, firstId, prefix, language, exercises } of groups) {
   }
 }
 
-function codingTaskFor(id, question) {
+function codingTaskFor(id, question, key) {
   const task = tasks.get(id);
-  return task && question.difficulty === "Advanced" &&
-    task.moduleId === question.module_id && task.questionCode === question.question_code
-    ? task : null;
+  if (!task || question.difficulty !== "Advanced" ||
+      task.moduleId !== question.module_id || task.questionCode !== question.question_code) {
+    return null;
+  }
+  const reviewed = key?.coding_task;
+  if (reviewed) {
+    return {
+      ...reviewed,
+      prompt: question.prompt,
+      explanation: key.explanation,
+      lineIndex: reviewed.lines.findIndex((line) => line.includes("{{line}}")),
+    };
+  }
+  return (question.revision ?? 0) === 0 ? task : null;
 }
 
 function publicCodingTask(task) {

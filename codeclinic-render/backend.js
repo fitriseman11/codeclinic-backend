@@ -80,12 +80,16 @@ async function getCodingTasks(uid, data) {
       profileRef, ...ids.map((id) => quiz.doc(String(id))),
     );
     requireProfile(profile);
+    const advanced = views.filter((view) => view.exists && view.get("difficulty") === "Advanced");
+    if (advanced.length === 0) return {};
+    const keys = await transaction.getAll(...advanced.map((view) => questions.doc(view.id)));
     const checkedModules = new Set();
     const result = {};
-    for (const view of views) {
-      if (!view.exists) continue;
+    for (const [index, view] of advanced.entries()) {
+      const key = keys[index];
+      if (!key.exists) continue;
       const question = view.data();
-      const task = codingTaskFor(Number(view.id), question);
+      const task = codingTaskFor(Number(view.id), question, key.data());
       if (!task) continue;
       if (!checkedModules.has(question.module_id)) {
         await requireUnlockedLevel(transaction, profileRef, question);
@@ -139,7 +143,8 @@ async function submitAttempt(uid, data) {
     }
     const view = publicQuestion.data();
     await requireUnlockedLevel(transaction, profileRef, view);
-    const codingTask = codingTaskFor(questionId, view);
+    const question = privateQuestion.data();
+    const codingTask = codingTaskFor(questionId, view, question);
     let correctId = null;
     let optionExplanations = {};
     let isCorrect;
@@ -152,20 +157,21 @@ async function submitAttempt(uid, data) {
       if (codeAnswer !== null || !view.options.some((item) => item.id === optionId)) {
         throw new HttpsError("failed-precondition", "Question options have changed. Reopen the quiz and choose again.");
       }
+    }
+    if (!codingTask || question.coding_task) {
       const answerRows = await transaction.get(options.where("question_id", "==", questionId));
       const correctOption = answerRows.docs.find((doc) => doc.get("is_correct") === true);
       correctId = Number(correctOption?.id);
       if (!Number.isSafeInteger(correctId) || !view.options.some((item) => item.id === correctId)) {
         throw new HttpsError("failed-precondition", "This question needs a valid answer key.");
       }
-      isCorrect = optionId === correctId;
+      if (!codingTask) isCorrect = optionId === correctId;
       optionExplanations = Object.fromEntries(answerRows.docs
         .filter((doc) => typeof doc.get("explanation") === "string" && doc.get("explanation").trim())
         .map((doc) => [doc.id, doc.get("explanation")]));
     }
 
     const current = summary.data() ?? {};
-    const question = privateQuestion.data();
     const firstCorrect = isCorrect && !solved.exists;
     const earned = firstCorrect ? (question.xp_reward ?? 50) : 0;
     const streak = current.last_active_date === today
