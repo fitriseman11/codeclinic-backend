@@ -2,6 +2,7 @@ const { createHash } = require("node:crypto");
 const { initializeApp } = require("firebase-admin/app");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 const { HttpsError } = require("firebase-functions/v2/https");
+const { codingTaskFor, publicCodingTask, matchesCodingAnswer } = require("./advanced_coding");
 
 initializeApp();
 const db = getFirestore();
@@ -66,9 +67,45 @@ async function requireUnlockedLevel(transaction, profileRef, question) {
   }
 }
 
+async function getCodingTasks(uid, data) {
+  if (!Array.isArray(data.question_ids) || data.question_ids.length > 100) {
+    throw new HttpsError("invalid-argument", "Request up to 100 question IDs.");
+  }
+  const ids = [...new Set(data.question_ids.map((id) => positiveInteger(id, "question ID")))];
+  if (ids.length === 0) return {};
+
+  const profileRef = users.doc(uid);
+  return db.runTransaction(async (transaction) => {
+    const [profile, ...views] = await transaction.getAll(
+      profileRef, ...ids.map((id) => quiz.doc(String(id))),
+    );
+    requireProfile(profile);
+    const checkedModules = new Set();
+    const result = {};
+    for (const view of views) {
+      if (!view.exists) continue;
+      const question = view.data();
+      const task = codingTaskFor(Number(view.id), question);
+      if (!task) continue;
+      if (!checkedModules.has(question.module_id)) {
+        await requireUnlockedLevel(transaction, profileRef, question);
+        checkedModules.add(question.module_id);
+      }
+      result[view.id] = publicCodingTask(task);
+    }
+    return result;
+  });
+}
+
 async function submitAttempt(uid, data) {
   const questionId = positiveInteger(data.question_id, "question ID");
-  const optionId = positiveInteger(data.selected_option_id, "option ID");
+  const codeAnswer = data.code_answer === undefined
+    ? null : inputText(data.code_answer, "code line", 500);
+  const optionId = codeAnswer === null
+    ? positiveInteger(data.selected_option_id, "option ID") : null;
+  if (codeAnswer !== null && (data.selected_option_id !== undefined || /[\r\n]/.test(codeAnswer))) {
+    throw new HttpsError("invalid-argument", "Submit one line of code.");
+  }
   if (typeof data.attempt_id !== "string" || !/^[a-zA-Z0-9]{20}$/.test(data.attempt_id)) {
     throw new HttpsError("invalid-argument", "Invalid attempt ID.");
   }
@@ -91,7 +128,8 @@ async function submitAttempt(uid, data) {
     requireProfile(profile);
     if (previous.exists) {
       const attempt = previous.data();
-      if (attempt.question_id !== questionId || attempt.selected_option_id !== optionId) {
+      if (attempt.question_id !== questionId || attempt.selected_option_id !== optionId ||
+          (attempt.code_answer ?? null) !== codeAnswer) {
         throw new HttpsError("already-exists", "This attempt has already been saved.");
       }
       return attempt.result;
@@ -101,19 +139,33 @@ async function submitAttempt(uid, data) {
     }
     const view = publicQuestion.data();
     await requireUnlockedLevel(transaction, profileRef, view);
-    if (!view.options.some((item) => item.id === optionId)) {
-      throw new HttpsError("failed-precondition", "Question options have changed. Reopen the quiz and choose again.");
-    }
-    const answerRows = await transaction.get(options.where("question_id", "==", questionId));
-    const correctOption = answerRows.docs.find((doc) => doc.get("is_correct") === true);
-    const correctId = Number(correctOption?.id);
-    if (!Number.isSafeInteger(correctId) || !view.options.some((item) => item.id === correctId)) {
-      throw new HttpsError("failed-precondition", "This question needs a valid answer key.");
+    const codingTask = codingTaskFor(questionId, view);
+    let correctId = null;
+    let optionExplanations = {};
+    let isCorrect;
+    if (codingTask) {
+      if (codeAnswer === null) {
+        throw new HttpsError("failed-precondition", "This question now requires a typed line of code. Reopen the quiz.");
+      }
+      isCorrect = matchesCodingAnswer(codingTask, codeAnswer);
+    } else {
+      if (codeAnswer !== null || !view.options.some((item) => item.id === optionId)) {
+        throw new HttpsError("failed-precondition", "Question options have changed. Reopen the quiz and choose again.");
+      }
+      const answerRows = await transaction.get(options.where("question_id", "==", questionId));
+      const correctOption = answerRows.docs.find((doc) => doc.get("is_correct") === true);
+      correctId = Number(correctOption?.id);
+      if (!Number.isSafeInteger(correctId) || !view.options.some((item) => item.id === correctId)) {
+        throw new HttpsError("failed-precondition", "This question needs a valid answer key.");
+      }
+      isCorrect = optionId === correctId;
+      optionExplanations = Object.fromEntries(answerRows.docs
+        .filter((doc) => typeof doc.get("explanation") === "string" && doc.get("explanation").trim())
+        .map((doc) => [doc.id, doc.get("explanation")]));
     }
 
     const current = summary.data() ?? {};
     const question = privateQuestion.data();
-    const isCorrect = optionId === correctId;
     const firstCorrect = isCorrect && !solved.exists;
     const earned = firstCorrect ? (question.xp_reward ?? 50) : 0;
     const streak = current.last_active_date === today
@@ -136,15 +188,15 @@ async function submitAttempt(uid, data) {
     const result = {
       is_correct: isCorrect, xp_earned: earned, already_solved: solved.exists,
       total_xp: totalXp, streak_days: streak, correct_option_id: correctId,
-      explanation: question.explanation ?? "",
-      option_explanations: Object.fromEntries(answerRows.docs
-        .filter((doc) => typeof doc.get("explanation") === "string" && doc.get("explanation").trim())
-        .map((doc) => [doc.id, doc.get("explanation")])),
-      wrong_snippet: question.wrong_snippet ?? null,
-      correct_snippet: question.correct_snippet ?? null,
+      explanation: codingTask?.explanation ?? question.explanation ?? "",
+      option_explanations: optionExplanations,
+      wrong_snippet: codingTask ? null : question.wrong_snippet ?? null,
+      correct_snippet: codingTask ? null : question.correct_snippet ?? null,
+      ...(codingTask ? { submitted_code: codeAnswer, correct_code: codingTask.answers[0] } : {}),
     };
     transaction.create(attemptRef, {
       question_id: questionId, selected_option_id: optionId,
+      ...(codingTask ? { code_answer: codeAnswer } : {}),
       time_spent_seconds: timeSpent, attempted_at: FieldValue.serverTimestamp(),
       question_code: view.question_code, module_title: view.module_title,
       difficulty: view.difficulty, is_correct: isCorrect, xp_earned: earned, result,
@@ -572,6 +624,7 @@ async function handleRequest(request) {
     return profile(uid, request.auth.token.email ?? "");
   }
   if (action === "submitAttempt") return submitAttempt(uid, data);
+  if (action === "getCodingTasks") return getCodingTasks(uid, data);
   if (action === "profile") return profile(uid, request.auth.token.email ?? "");
   if (action === "leaderboard") return { leaderboard: await leaderboard(uid, data.period) };
   if (action === "prepareAccountDeletion") {
