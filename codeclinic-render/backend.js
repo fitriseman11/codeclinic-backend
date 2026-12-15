@@ -203,7 +203,7 @@ async function submitAttempt(uid, data) {
       question_id: questionId, selected_option_id: optionId,
       ...(codingTask ? { code_answer: codeAnswer } : {}),
       time_spent_seconds: timeSpent, attempted_at: FieldValue.serverTimestamp(),
-      question_code: view.question_code, module_title: view.module_title,
+      question_code: view.question_code, module_id: view.module_id, module_title: view.module_title,
       difficulty: view.difficulty, is_correct: isCorrect, xp_earned: earned, result,
     });
     if (firstCorrect) transaction.create(solvedRef, { question_id: questionId });
@@ -429,6 +429,96 @@ async function getStudent(teacherId, data) {
   });
 }
 
+async function getStudentAnalytics(teacherId, data) {
+  const uid = targetStudentId(data);
+  const ref = users.doc(uid);
+  return db.runTransaction(async (transaction) => {
+    const [teacher, student, role, summary] = await transaction.getAll(
+      admins.doc(teacherId), ref, admins.doc(uid), stats.doc(uid),
+    );
+    requireStudentInRoster(teacher, student, role);
+
+    const [moduleRows, questionRows, solvedRows, attemptRows] = await Promise.all([
+      transaction.get(modules.select("title", "slug")),
+      transaction.get(quiz.select("module_id", "difficulty", "question_code", "prompt")),
+      transaction.get(ref.collection("solved").select()),
+      transaction.get(ref.collection("attempts").select(
+        "question_id", "question_code", "module_id", "module_title",
+        "difficulty", "is_correct", "attempted_at",
+      )),
+    ]);
+    const report = studentAnalytics(moduleRows.docs, questionRows.docs, solvedRows.docs, attemptRows.docs);
+    return { student: studentDetails(student, summary.data() ?? {}), ...report };
+  });
+}
+
+function studentAnalytics(moduleDocs, questionDocs, solvedDocs, attemptDocs) {
+  const modules = new Map(moduleDocs.map((doc) => {
+    const id = Number(doc.id);
+    return [id, {
+      id, title: doc.get("title"), slug: doc.get("slug"),
+      levels: new Map(levels.map((difficulty) => [
+        difficulty, { difficulty, available: 0, solved: 0, attempts: 0, correct: 0 },
+      ])),
+    }];
+  }));
+  const moduleIdsByTitle = new Map([...modules.values()].map((module) => [module.title, module.id]));
+  const questions = new Map(questionDocs.map((doc) => [doc.id, doc.data()]));
+  const solved = new Set(solvedDocs.map((doc) => doc.id));
+  for (const [id, question] of questions) {
+    const level = modules.get(question.module_id)?.levels.get(question.difficulty);
+    if (!level) continue;
+    level.available++;
+    if (solved.has(id)) level.solved++;
+  }
+
+  const exercises = new Map();
+  for (const doc of attemptDocs) {
+    const attempt = doc.data();
+    const question = questions.get(String(attempt.question_id));
+    // Older attempts recorded the module title in place of its ID.
+    const moduleId = attempt.module_id ?? moduleIdsByTitle.get(attempt.module_title) ??
+      question?.module_id ?? null;
+    const difficulty = attempt.difficulty ?? question?.difficulty ?? "";
+    const module = modules.get(moduleId);
+    const level = module?.levels.get(difficulty);
+    const correct = attempt.is_correct === true || attempt.is_correct === 1;
+    if (level) {
+      level.attempts++;
+      level.correct += Number(correct);
+    }
+
+    const code = attempt.question_code ?? question?.question_code ?? "";
+    const key = JSON.stringify([
+      attempt.question_id ?? (code || doc.id), moduleId ?? attempt.module_title ?? "", difficulty,
+    ]);
+    const timestamp = attempt.attempted_at?.toDate?.().toISOString() ?? null;
+    const row = exercises.get(key) ?? {
+      question_code: code, module_id: moduleId, difficulty,
+      module_title: module?.title ?? attempt.module_title ?? "",
+      prompt: question?.module_id === moduleId && question?.difficulty === difficulty
+        ? question.prompt ?? "" : "",
+      attempts: 0, correct: 0, last_attempted_at: timestamp, last_correct: correct,
+    };
+    row.attempts++;
+    row.correct += Number(correct);
+    if (timestamp && (!row.last_attempted_at || timestamp > row.last_attempted_at)) {
+      row.last_attempted_at = timestamp;
+      row.last_correct = correct;
+      row.question_code = code;
+    }
+    exercises.set(key, row);
+  }
+
+  return {
+    modules: [...modules.values()].sort((a, b) => a.id - b.id)
+      .map((module) => ({ ...module, levels: [...module.levels.values()] })),
+    exercises: [...exercises.values()].sort((a, b) =>
+      (b.last_attempted_at ?? "").localeCompare(a.last_attempted_at ?? "") ||
+      a.question_code.localeCompare(b.question_code)),
+  };
+}
+
 async function updateStudent(teacherId, data) {
   const uid = targetStudentId(data);
   const fields = {
@@ -650,6 +740,7 @@ async function handleRequest(request) {
     return profile(uid, request.auth.token.email ?? "");
   }
   if (action === "studentDetails") return getStudent(uid, data);
+  if (action === "studentAnalytics") return getStudentAnalytics(uid, data);
   if (action === "updateStudent") return updateStudent(uid, data);
   if (action === "questionForEdit") return questionForEdit(uid, data);
   if (action === "adminDashboard") {
