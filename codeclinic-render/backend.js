@@ -100,6 +100,41 @@ async function getCodingTasks(uid, data) {
   });
 }
 
+// Older accounts have attempts but no review list. Reconstruct it once in
+// chronological order, then maintain it in the same transaction as each grade.
+async function readReviewIds(transaction, ref, summary) {
+  const stored = summary.get("review_ids");
+  if (Array.isArray(stored)) return new Set(stored);
+  const pending = new Set();
+  if (!summary.exists) return pending;
+  const history = await transaction.get(ref.collection("attempts")
+    .orderBy("attempted_at").select("question_id", "is_correct"));
+  for (const row of history.docs) {
+    const id = Number(row.get("question_id"));
+    if (!Number.isSafeInteger(id) || id <= 0) continue;
+    if (row.get("is_correct")) pending.delete(id);
+    else pending.add(id);
+  }
+  return pending;
+}
+
+async function reviewIdsForProfile(ref, summary) {
+  let ids = summary.get("review_ids");
+  if (!Array.isArray(ids) && summary.exists) {
+    ids = await db.runTransaction(async (transaction) => {
+      const latest = await transaction.get(summary.ref);
+      const pending = await readReviewIds(transaction, ref, latest);
+      if (latest.exists && !Array.isArray(latest.get("review_ids"))) {
+        transaction.update(summary.ref, { review_ids: [...pending] });
+      }
+      return [...pending];
+    });
+  }
+  if (!ids?.length) return [];
+  const active = await db.getAll(...ids.map((id) => quiz.doc(String(id))), { fieldMask: ["question_code"] });
+  return active.filter((doc) => doc.exists).map((doc) => Number(doc.id));
+}
+
 async function submitAttempt(uid, data) {
   const questionId = positiveInteger(data.question_id, "question ID");
   const codeAnswer = data.code_answer === undefined
@@ -171,6 +206,9 @@ async function submitAttempt(uid, data) {
     }
 
     const current = summary.data() ?? {};
+    const pending = await readReviewIds(transaction, profileRef, summary);
+    if (isCorrect) pending.delete(questionId);
+    else pending.add(questionId);
     const firstCorrect = isCorrect && !solved.exists;
     const earned = firstCorrect ? (question.xp_reward ?? 50) : 0;
     const streak = current.last_active_date === today
@@ -208,6 +246,7 @@ async function submitAttempt(uid, data) {
     });
     if (firstCorrect) transaction.create(solvedRef, { question_id: questionId });
     transaction.set(statsRef, {
+      review_ids: [...pending],
       xp: totalXp, streak_days: streak, last_active_date: today, daily_xp: dailyXp,
       best_streak: Math.max(current.best_streak ?? 0, streak),
       attempts: (current.attempts ?? 0) + 1,
@@ -343,6 +382,7 @@ async function profile(uid, email) {
       accuracy: accuracy(value.correct ?? 0, value.attempts ?? 0),
     },
     recent_activity: recent.docs.map(attemptSummary),
+    review_ids: await reviewIdsForProfile(ref, summary),
     badges: [],
   };
 }
@@ -595,8 +635,11 @@ async function questionForEdit(uid, data) {
     if (!view.exists || !key.exists) throw new HttpsError("not-found", "Question not found.");
     const answers = await transaction.get(options.where("question_id", "==", id));
     const byId = new Map(answers.docs.map((option) => [option.id, option.data()]));
+    const task = codingTaskFor(id, view.data(), key.data());
     return {
       ...view.data(), ...key.data(), id,
+      coding_task: task ? { ...publicCodingTask(task), answers: task.answers } : null,
+      ...(task ? { prompt: task.prompt, explanation: task.explanation } : {}),
       revision: view.get("revision") ?? 0,
       options: view.get("options").map((option) => {
         const answer = byId.get(String(option.id));
@@ -608,6 +651,13 @@ async function questionForEdit(uid, data) {
       }),
     };
   });
+}
+
+function draftAnswers(task, solution) {
+  if (/[\r\n]/.test(solution)) {
+    throw new HttpsError("invalid-argument", "Enter one line for the coding solution.");
+  }
+  return matchesCodingAnswer(task, solution) ? task.answers : [solution];
 }
 
 async function saveQuestion(uid, data, questionId) {
@@ -666,6 +716,20 @@ async function saveQuestion(uid, data, questionId) {
       }
       if (previous.get("difficulty") === display.difficulty) {
         nextDisplay.xp_reward = previous.get("xp_reward") ?? display.xp_reward;
+      }
+      // Editing an existing coding exercise must keep its editable line.
+      const original = await transaction.get(questions.doc(String(id)));
+      const task = codingTaskFor(id, previous.data(), original.data());
+      if (task && display.difficulty === "Advanced") {
+        if (previous.get("question_code") !== display.question_code ||
+            previous.get("module_id") !== moduleId) {
+          throw new HttpsError("invalid-argument", "Keep the original module and question code for a coding exercise.");
+        }
+        const solution = answerOptions.find((option) => option.is_correct).option_text;
+        privateFields.coding_task = {
+          language: task.language, lines: task.lines,
+          answers: draftAnswers(task, solution),
+        };
       }
       oldOptions = (await transaction.get(options.where("question_id", "==", id))).docs;
     }
@@ -743,6 +807,15 @@ async function handleRequest(request) {
   if (action === "studentAnalytics") return getStudentAnalytics(uid, data);
   if (action === "updateStudent") return updateStudent(uid, data);
   if (action === "questionForEdit") return questionForEdit(uid, data);
+  if (action === "previewCode") {
+    const answer = inputText(data.code_answer, "code line", 500);
+    const solution = inputText(data.solution, "solution", 500);
+    const original = await questionForEdit(uid, data);
+    const task = original.coding_task;
+    if (!task) throw new HttpsError("failed-precondition", "Reopen the coding question.");
+    const answers = draftAnswers(task, solution);
+    return { is_correct: matchesCodingAnswer({ ...task, answers }, answer) };
+  }
   if (action === "adminDashboard") {
     const teacher = await admins.doc(uid).get();
     requireTeacher(teacher);
